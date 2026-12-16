@@ -9,6 +9,7 @@ import copy
 import os
 import warnings
 from collections import defaultdict
+from functools import lru_cache
 from typing import TYPE_CHECKING, TypeAlias, TypeVar, cast
 
 import numpy as np
@@ -50,6 +51,8 @@ __date__ = "April 2020"
 
 MODULE_DIR: str = os.path.dirname(os.path.abspath(__file__))
 MU_H2O: float = -2.4583  # Free energy of formation of water, eV/H2O, used by MaterialsProjectAqueousCompatibility
+MU_CO2: float = -4.0004  # Free energy of formation of CO2(aq), eV/CO2 (NBS: -385.98 kJ/mol), for open-CO2 Pourbaix
+MU_C: float = MU_CO2 - 2 * MU_H2O  # chemical potential of C referenced to CO2 and H2O, eV/C
 MP2020_COMPAT_CONFIG = loadfn(f"{MODULE_DIR}/MP2020Compatibility.yaml")
 MP_COMPAT_CONFIG = loadfn(f"{MODULE_DIR}/MPCompatibility.yaml")
 SMOOTH_PES_CONFIG = loadfn(f"{MODULE_DIR}/SmoothPESCompatibility.yaml")
@@ -1349,6 +1352,25 @@ class MITAqueousCompatibility(CorrectionsList):
         )
 
 
+@lru_cache(maxsize=1)
+def _load_solid_entropies() -> dict[str, float]:
+    """Load the -T*S values (eV/atom, 300 K) of solids from data/phonon_entropies.json.
+
+    For each formula, the UMA (uma-s-1p1) phonon entropy is used if present, otherwise the
+    NIST-NBS experimental entropy.
+    """
+    sources = (("uMLIP", "uma-s-1p1"), ("Experiment", "NIST-NBS"))
+    entropies: dict[str, float] = {}
+    for record in loadfn(f"{MODULE_DIR}/data/phonon_entropies.json"):
+        data = record.get("entropy_per_atom", {})
+        for source, method in sources:
+            value = data.get(source, {}).get(method, {}).get("entropy_eV_per_atom")
+            if value is not None:
+                entropies[record["formula"]] = value
+                break
+    return entropies
+
+
 @due.dcite(
     Doi(
         "10.1103/PhysRevB.85.235438",
@@ -1387,6 +1409,11 @@ class MaterialsProjectAqueousCompatibility(Compatibility):
         o2_energy: float | None = None,
         h2o_energy: float | None = None,
         h2o_adjustments: float | None = None,
+        entropy_reference: Literal["kubaschewski", "nbs"] = "kubaschewski",
+        solid_entropies: bool = False,
+        hydrate_correction: bool = True,
+        nitrogen_correction: float = 0.0,
+        universal_solid_shift_eV_per_atom: float = 0.0,
     ) -> None:
         """Initialize the MaterialsProjectAqueousCompatibility class.
 
@@ -1409,6 +1436,24 @@ class MaterialsProjectAqueousCompatibility(Compatibility):
             h2o_adjustments: Total energy adjustments applied to one water molecule, in eV/atom.
                 If not set, this value will be determined from any H2O entries passed to process_entries.
                 Default: None
+            entropy_reference: Source of the standard-state entropies (-T*S, eV/atom) of the molecular-like
+                compounds O2, N2, F2, Cl2, Br, Hg and H2O. "kubaschewski" (default) uses the original MP values
+                at 298 K. "nbs" uses values consistent with the Wagman/NBS tables, applied at 300 K. Note that
+                the O2 and H2O entropies enter the fitted H2 energy, so this choice shifts all H-containing
+                entries. Default: "kubaschewski"
+            solid_entropies: If True, add -T*S at 300 K to solid compounds whose reduced formula appears in
+                the bundled phonon entropy database (data/phonon_entropies.json; harmonic phonon entropies
+                computed with the UMA uma-s-1p1 MLIP, with NIST-NBS experimental values as fallback). The
+                molecular-like compounds above and H2 are never overwritten. Default: False
+            hydrate_correction: If True (default), replace the DFT energy of embedded H2O in hydrates with
+                MU_H2O (see get_adjustments). Set False to disable, e.g. when solid_entropies or
+                universal_solid_shift_eV_per_atom is used to correct solid energies instead.
+            nitrogen_correction: Energy correction in eV per N atom applied to every N-containing compound
+                other than N2. 0.26 eV/N was used in the pyEQL Pourbaix work. Default: 0 (off).
+            universal_solid_shift_eV_per_atom: Uniform energy shift in eV/atom applied to all compounds
+                (not elements, and not O2, N2, F2, Cl2, Br, Hg, H2 or H2O), to correct systematic errors of
+                DFT formation energies relative to the Wagman/NBS free energies of formation. -0.055 to
+                -0.062 eV/atom was used in the pyEQL Pourbaix work. Default: 0 (off).
         """
         self.solid_compat = None
         # check whether solid_compat has been instantiated
@@ -1435,17 +1480,47 @@ class MaterialsProjectAqueousCompatibility(Compatibility):
                 stacklevel=2,
             )
 
-        # Standard state entropy of molecular-like compounds at 298K (-T delta S)
-        # from Kubaschewski Tables (eV/atom)
-        self.cpd_entropies = {
-            "O2": 0.316731,
-            "N2": 0.295729,
-            "F2": 0.313025,
-            "Cl2": 0.344373,
-            "Br": 0.235039,
-            "Hg": 0.234421,
-            "H2O": 0.071963,  # 0.215891 eV/H2O
-        }
+        if entropy_reference == "kubaschewski":
+            # Standard state entropy of molecular-like compounds at 298K (-T delta S)
+            # from Kubaschewski Tables (eV/atom)
+            self.entropy_temperature = 298
+            self.cpd_entropies = {
+                "O2": 0.316731,
+                "N2": 0.295729,
+                "F2": 0.313025,
+                "Cl2": 0.344373,
+                "Br": 0.235039,
+                "Hg": 0.234421,
+                "H2O": 0.071963,  # 0.215891 eV/H2O
+            }
+        elif entropy_reference == "nbs":
+            # Standard state entropy of molecular-like compounds at 300K (-T delta S)
+            # consistent with the Wagman/NBS tables (eV/atom)
+            self.entropy_temperature = 300
+            self.cpd_entropies = {
+                "O2": 0.311731,
+                "N2": 0.300729,
+                "F2": 0.315562,
+                "Cl2": 0.339373,
+                "Br": 0.235039,
+                "Hg": 0.234421,
+                "H2O": 0.076963,  # 0.230889 eV/H2O
+            }
+        else:
+            raise ValueError(f"Unknown {entropy_reference=}, expected 'kubaschewski' or 'nbs'")
+        self.entropy_reference = entropy_reference
+
+        self.solid_entropies = solid_entropies
+        if solid_entropies:
+            protected = {"H2", *self.cpd_entropies}
+            for formula, entropy in _load_solid_entropies().items():
+                if formula not in protected:
+                    self.cpd_entropies[formula] = entropy
+
+        self.hydrate_correction = hydrate_correction
+        self.nitrogen_correction = nitrogen_correction
+        self.universal_solid_shift_eV_per_atom = universal_solid_shift_eV_per_atom
+
         self.name = "MP Aqueous free energy adjustment"
         super().__init__()
 
@@ -1519,14 +1594,45 @@ class MaterialsProjectAqueousCompatibility(Compatibility):
         if rform in self.cpd_entropies:
             adjustments.append(
                 TemperatureEnergyAdjustment(
-                    -self.cpd_entropies[rform] / 298,
-                    298,
+                    -self.cpd_entropies[rform] / self.entropy_temperature,
+                    self.entropy_temperature,
                     comp.num_atoms,
                     uncertainty_per_deg=np.nan,
                     name="Compound entropy at room temperature",
                     cls=adj_cls,
                     description="Adds the entropy (T delta S) to energies of compounds that "
-                    "are gaseous or liquid at standard state",
+                    "are gaseous or liquid at standard state, or of solids with tabulated entropies",
+                )
+            )
+
+        # empirical correction for nitrogen-containing compounds
+        if self.nitrogen_correction and rform != "N2" and "N" in comp:
+            adjustments.append(
+                CompositionEnergyAdjustment(
+                    self.nitrogen_correction,
+                    comp["N"],
+                    uncertainty_per_atom=np.nan,
+                    name="MP Aqueous Nitrogen correction",
+                    cls=adj_cls,
+                    description="Adjusts the energy of nitrogen-containing compounds so that their "
+                    "free energies match experimental values",
+                )
+            )
+
+        # uniform shift for compounds, excluding elements and molecular-like reference states
+        if self.universal_solid_shift_eV_per_atom and not (
+            comp.is_element or rform in {"O2", "N2", "F2", "Cl2", "Br", "Hg", "H2", "H2O"}
+        ):
+            total_shift = self.universal_solid_shift_eV_per_atom * comp.num_atoms
+            adjustments.append(
+                ConstantEnergyAdjustment(
+                    total_shift,
+                    uncertainty=np.nan,
+                    name="MP Aqueous universal solid shift",
+                    cls=adj_cls,
+                    description=f"Applies a uniform shift of {self.universal_solid_shift_eV_per_atom:+.4f} "
+                    "eV/atom to compounds to correct systematic DFT errors relative to experimental "
+                    "free energies of formation",
                 )
             )
 
@@ -1549,7 +1655,7 @@ class MaterialsProjectAqueousCompatibility(Compatibility):
         # This means we have to 1) reverse any energy corrections that have already been
         # applied to H and O in water and then 2) remove the free energy of the water
         # molecules from the hydrated solid energy.
-        if rform != "H2O":
+        if self.hydrate_correction and rform != "H2O":
             # count the number of whole water molecules in the composition
             rcomp, factor = comp.get_reduced_composition_and_factor()
             nH2O = int(min(rcomp["H"] / 2.0, rcomp["O"])) * factor

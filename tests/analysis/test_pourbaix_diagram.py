@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import itertools
 import multiprocessing
 from copy import deepcopy
 
@@ -9,7 +10,9 @@ import pytest
 from monty.serialization import dumpfn, loadfn
 from pytest import approx
 
+from pymatgen.analysis.compatibility import MU_CO2
 from pymatgen.analysis.pourbaix_diagram import (
+    PREFAC,
     IonEntry,
     MultiEntry,
     PourbaixDiagram,
@@ -485,6 +488,124 @@ class TestPourbaixDiagram:
         )
         new_binary = PourbaixDiagram.from_dict(pd_binary.as_dict())
         assert len(pd_binary.stable_entries) == len(new_binary.stable_entries)
+
+
+# Standard free energies of formation at 298.15 K (NBS tables), kJ/mol
+NBS_CA_C_FREE_ENERGIES = {
+    "Ca": ("Solid", 0.0),
+    "C": ("Solid", 0.0),
+    "Ca(OH)2": ("Solid", -868.07),
+    "CaCO3": ("Solid", -1128.79),
+    "Ca[2+]": ("Ion", -553.58),
+    "CaCO3(aq)": ("Ion", -1081.39),
+    "CO3[2-]": ("Ion", -527.81),
+}
+
+# Dissolved CO2 in equilibrium with air (K_H = 0.034 M/atm, pCO2 = 4.2e-4 atm)
+MU_CO2_AIR = MU_CO2 + PREFAC * np.log10(0.034 * 4.2e-4)
+
+
+class TestOpenCO2PourbaixDiagram:
+    @classmethod
+    def setup_class(cls):
+        cls.ca_entries = [
+            PourbaixEntry(
+                ComputedEntry(formula, g / 96.485)
+                if phase == "Solid"
+                else IonEntry(Ion.from_formula(formula), g / 96.485),
+                entry_id=formula,
+            )
+            for formula, (phase, g) in NBS_CA_C_FREE_ENERGIES.items()
+        ]
+        cls.test_data = loadfn(f"{TEST_DIR}/pourbaix_test_data.json")
+
+    def ca_diagram(self, mu_CO2, **kwargs):
+        return PourbaixDiagram(
+            self.ca_entries, comp_dict={"Ca": 1}, conc_dict={"Ca": 1e-3}, open_CO2=True, mu_CO2=mu_CO2, **kwargs
+        )
+
+    @staticmethod
+    def domain_pH_range(pbx, entry_id):
+        for entry, vertices in pbx._stable_domain_vertices.items():
+            if entry.entry_id == entry_id:
+                return vertices[:, 0].min(), vertices[:, 0].max()
+        return None
+
+    def test_entry_quantities(self):
+        caco3 = next(e for e in self.ca_entries if e.entry_id == "CaCO3")
+        assert caco3.nCO2 == 1
+        assert caco3.nH2O_CO2 == 1
+        assert caco3.npH_CO2 == -2
+        assert caco3.nPhi_CO2 == -2
+        assert caco3.normalization_factor_CO2 == 1
+        assert caco3.n_conc == 0
+        assert caco3.energy_without_conc_term == approx(caco3.energy)
+        g = caco3.energy_at_conditions_CO2(7, 0, MU_CO2_AIR)
+        assert g == approx(caco3.energy_CO2 - MU_CO2_AIR - 2 * PREFAC * 7)
+        ca_ion = next(e for e in self.ca_entries if e.entry_id == "Ca[2+]")
+        assert ca_ion.n_conc == 1
+        assert ca_ion.energy_without_conc_term == approx(ca_ion.energy - ca_ion.conc_term)
+
+    def test_calcite(self):
+        pbx = self.ca_diagram(MU_CO2_AIR)
+        assert {el.symbol for el in pbx.pbx_elts} == {"Ca"}
+        # carbonate (C/H/O-only) ions are part of the reservoir; complexes take the Ca concentration
+        assert {e.entry_id for e in pbx._filtered_entries} >= {"CaCO3", "Ca[2+]", "CaCO3(aq)", "Ca"}
+        assert "CO3[2-]" not in {e.entry_id for e in pbx._filtered_entries}
+        assert all(e.concentration == approx(1e-3) for e in pbx._filtered_entries if e.phase_type == "Ion")
+
+        # CaCO3 + 2H+ -> Ca2+ + CO2(aq) + H2O; analytic boundary at pH 8.128 for 1 mM Ca and air CO2
+        dG = -553.58 + MU_CO2 * 96.485 - 2.4583 * 96.485 + 1128.79  # kJ/mol
+        pH_boundary = (-dG / 96.485 / PREFAC - np.log10(1e-3) - np.log10(0.034 * 4.2e-4)) / 2
+        pH_min, pH_max = self.domain_pH_range(pbx, "CaCO3")
+        assert pH_min == approx(pH_boundary, abs=1e-6)
+        assert pH_max == approx(16)
+        assert pbx.get_stable_entry(10, 0).entry_id == "CaCO3"
+        assert pbx.get_stable_entry(5, 0).entry_id == "Ca[2+]"
+        caco3 = next(e for e in pbx.all_entries if e.entry_id == "CaCO3")
+        assert pbx.get_decomposition_energy(caco3, 10, 0) == approx(0, abs=1e-8)
+        assert pbx.get_decomposition_energy(caco3, 4, 0) > 0
+
+        # with 1 eV less CO2 chemical potential, calcite is no longer stable
+        assert self.domain_pH_range(self.ca_diagram(MU_CO2_AIR - 1.0), "CaCO3") is None
+
+    def test_multi_element(self):
+        pbx = PourbaixDiagram(
+            self.test_data["C-Na-Sn"], comp_dict={"Na": 1, "Sn": 12, "C": 24}, open_CO2=True, mu_CO2=MU_CO2_AIR
+        )
+        assert {el.symbol for el in pbx.pbx_elts} == {"Na", "Sn"}
+        assert pbx._elt_comp == {"Na": 1, "Sn": 12}
+        assert all(isinstance(e, MultiEntry) for e in pbx.all_entries)
+        names = {" + ".join(sorted(x.name for x in e.entry_list)) for e in pbx.stable_entries}
+        assert "Na2CO3(s) + SnO2(s)" in names
+
+        # the hull pre-filter must keep the same stable set as a brute-force enumeration
+        ents = pbx._filtered_entries
+        tot = Composition(pbx._elt_comp)
+        combos = [*itertools.combinations(ents, 1), *itertools.combinations(ents, 2)]
+        brute = [m for c in combos if (m := PourbaixDiagram.process_multientry_CO2(c, tot))]
+        domains, _ = PourbaixDiagram.get_CO2_pourbaix_domains(brute, MU_CO2_AIR)
+        assert {" + ".join(sorted(x.name for x in e.entry_list)) for e in domains} == names
+
+    def test_serialization(self):
+        pbx = self.ca_diagram(MU_CO2_AIR)
+        new = PourbaixDiagram.from_dict(pbx.as_dict())
+        assert new.open_CO2
+        assert new.mu_CO2 == approx(MU_CO2_AIR)
+        assert {e.entry_id for e in new.stable_entries} == {e.entry_id for e in pbx.stable_entries}
+
+    def test_closed_default_unchanged(self):
+        pbx = PourbaixDiagram(self.ca_entries, comp_dict={"Ca": 1}, conc_dict={"Ca": 1e-3, "C": 1e-3})
+        assert not pbx.open_CO2
+        assert pbx.mu_CO2 is None
+
+    def test_invalid_input(self):
+        with pytest.raises(ValueError, match="mu_CO2 must be provided when open_CO2 is True"):
+            PourbaixDiagram(self.ca_entries, open_CO2=True)
+        with pytest.raises(NotImplementedError, match="single-entry"):
+            PourbaixDiagram([MultiEntry(self.ca_entries[:1])], open_CO2=True, mu_CO2=MU_CO2_AIR)
+        with pytest.raises(ValueError, match="closed elements"):
+            PourbaixDiagram(self.ca_entries, comp_dict={"C": 1}, open_CO2=True, mu_CO2=MU_CO2_AIR)
 
 
 class TestPourbaixPlotter:

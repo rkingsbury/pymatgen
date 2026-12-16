@@ -145,6 +145,35 @@ class PourbaixEntry(MSONable, Stringify):
         """The number of electrons."""
         return self.npH - self.charge
 
+    # Quantities for Pourbaix diagrams open to a CO2 reservoir (PourbaixDiagram(open_CO2=True)).
+    # Each C atom is exchanged with the reservoir via CO2 + 4H+ + 4e- <-> C + 2H2O.
+    @property
+    def nCO2(self) -> float:
+        """The number of CO2 exchanged with the reservoir (i.e., the number of C atoms)."""
+        return self.entry.composition.get("C", 0)
+
+    @property
+    def nH2O_CO2(self) -> float:
+        """The number of H2O in an open-CO2 system."""
+        return self.nH2O - 2 * self.nCO2
+
+    @property
+    def npH_CO2(self) -> float:
+        """The number of H+ in an open-CO2 system."""
+        return self.npH + 4 * self.nCO2
+
+    @property
+    def nPhi_CO2(self) -> float:
+        """The number of electrons in an open-CO2 system."""
+        return self.npH_CO2 - self.charge
+
+    @property
+    def n_conc(self) -> int:
+        """Coefficient of the log10(concentration) axis for 3D diagrams that vary
+        concentration: 1 for ions, 0 for solids.
+        """
+        return int(isinstance(self.entry, IonEntry))
+
     @property
     def name(self) -> str:
         """The entry's name."""
@@ -158,6 +187,44 @@ class PourbaixEntry(MSONable, Stringify):
         """Total energy of the Pourbaix entry (at pH, V = 0 vs. SHE)."""
         # Note: this implicitly depends on formation energies as input
         return self.uncorrected_energy + self.conc_term - (MU_H2O * self.nH2O)
+
+    @property
+    def energy_without_conc_term(self) -> float:
+        """Total energy of the Pourbaix entry (at pH, V = 0 vs. SHE) without the
+        concentration term, e.g. for 3D Pourbaix diagrams that vary concentration.
+        """
+        return self.uncorrected_energy - (MU_H2O * self.nH2O)
+
+    @property
+    def energy_CO2(self) -> float:
+        """Total energy of the Pourbaix entry (at pH, V = 0 vs. SHE) in an open-CO2 system,
+        excluding the CO2 reservoir term -nCO2 * mu_CO2.
+        """
+        return self.uncorrected_energy + self.conc_term - (MU_H2O * self.nH2O_CO2)
+
+    def energy_at_conditions_CO2(self, pH: float, V: float, mu_CO2: float) -> float:
+        """Get free energy for a given pH and V in a system open to a CO2 reservoir.
+
+        Args:
+            pH (float): pH at which to evaluate free energy
+            V (float): voltage at which to evaluate free energy
+            mu_CO2 (float): chemical potential of the CO2 reservoir (eV/CO2)
+
+        Returns:
+            free energy at conditions
+        """
+        return self.energy_CO2 - self.nCO2 * mu_CO2 + self.npH_CO2 * PREFAC * pH + self.nPhi_CO2 * V
+
+    def normalized_energy_at_conditions_CO2(self, pH: float, V: float, mu_CO2: float) -> float:
+        """Open-CO2 energy at an electrochemical condition, normalized by the number of
+        atoms other than H, O and C. Compatible with numpy arrays for pH/V input.
+
+        Args:
+            pH (float): pH at condition
+            V (float): applied potential at condition
+            mu_CO2 (float): chemical potential of the CO2 reservoir (eV/CO2)
+        """
+        return self.energy_at_conditions_CO2(pH, V, mu_CO2) * self.normalization_factor_CO2
 
     @property
     def energy_per_atom(self) -> float:
@@ -256,6 +323,17 @@ class PourbaixEntry(MSONable, Stringify):
         return 1.0 / (self.num_atoms - self.composition.get("H", 0) - self.composition.get("O", 0))
 
     @property
+    def normalization_factor_CO2(self) -> float:
+        """Inverse of the number of atoms other than H, O and C in the composition."""
+        comp = self.composition
+        return 1.0 / (self.num_atoms - comp.get("H", 0) - comp.get("O", 0) - comp.get("C", 0))
+
+    @property
+    def reduced_formula_normalization(self) -> float:
+        """Factor relating the composition to its reduced formula."""
+        return self.composition.get_reduced_composition_and_factor()[1]
+
+    @property
     def composition(self) -> Composition:
         """Composition."""
         return self.entry.composition
@@ -294,12 +372,19 @@ class MultiEntry(PourbaixEntry):
         # Attributes that are weighted averages of entry attributes
         if attr in {
             "energy",
+            "energy_CO2",
             "npH",
             "nH2O",
+            "nCO2",
             "nPhi",
+            "nH2O_CO2",
+            "npH_CO2",
+            "nPhi_CO2",
+            "n_conc",
             "conc_term",
             "composition",
             "uncorrected_energy",
+            "energy_without_conc_term",
             "elements",
         }:
             # TODO: Composition could be changed for compat with sum
@@ -440,6 +525,8 @@ class PourbaixDiagram(MSONable):
         conc_dict: dict[str, float] | None = None,
         filter_solids: bool = True,
         nproc: int | None = None,
+        open_CO2: bool = False,
+        mu_CO2: float | None = None,
     ) -> None:
         """
         Args:
@@ -462,9 +549,23 @@ class PourbaixDiagram(MSONable):
                 most accurate Pourbaix diagrams.
             nproc (int): number of processes to generate multi-entries with
                 in parallel. Defaults to None (serial processing).
+            open_CO2 (bool): If True, carbon is treated as open to a CO2 reservoir with
+                chemical potential mu_CO2 (CO2 + 4H+ + 4e- <-> C + 2H2O), in addition to H
+                and O. Only entries whose non-H/O/C elements are all in comp_dict are kept,
+                and only those elements are balanced. Ion concentrations are set from
+                conc_dict by the most limiting non-H/O/C element. Requires single-entry
+                (not MultiEntry) input. Defaults to False.
+            mu_CO2 (float): Chemical potential of the CO2 reservoir in eV/CO2, on the same
+                scale as MU_CO2 in pymatgen.analysis.compatibility (standard free energy of
+                formation of CO2(aq)). Required if open_CO2 is True. For aqueous CO2 in
+                equilibrium with a gas phase, mu_CO2 = MU_CO2 + PREFAC * log10(K_H * pCO2).
         """
         entries = deepcopy(entries)
         self.filter_solids = filter_solids
+        self.open_CO2 = bool(open_CO2)
+        self.mu_CO2 = mu_CO2
+        if self.open_CO2 and mu_CO2 is None:
+            raise ValueError("mu_CO2 must be provided when open_CO2 is True.")
 
         # Get non-OH elements
         self.pbx_elts = list(
@@ -474,6 +575,8 @@ class PourbaixDiagram(MSONable):
 
         # Process multi-entry inputs
         if isinstance(entries[0], MultiEntry):
+            if self.open_CO2:
+                raise NotImplementedError("open_CO2 requires single-entry (not MultiEntry) input.")
             self._processed_entries = entries
             # Extract individual entries
             single_entries = list(set(itertools.chain.from_iterable([entry.entry_list for entry in entries])))
@@ -509,6 +612,15 @@ class PourbaixDiagram(MSONable):
             solid_entries = [entry for entry in entries if entry.phase_type == "Solid"]
             ion_entries = [entry for entry in entries if entry.phase_type == "Ion"]
 
+            if self.open_CO2:
+                if len(solid_entries + ion_entries) != len(entries):
+                    raise ValueError('All supplied entries must have a phase type of either "Solid" or "Ion"')
+                self._init_open_CO2(solid_entries, ion_entries, conc_dict, nproc)
+                self._stable_domains, self._stable_domain_vertices = self.get_CO2_pourbaix_domains(
+                    self._processed_entries, mu_CO2=self._mu_CO2
+                )
+                return
+
             # If a conc_dict is specified, override individual entry concentrations
             for entry in ion_entries:
                 ion_elts = list(set(entry.elements) - self.elements_ho)
@@ -540,6 +652,70 @@ class PourbaixDiagram(MSONable):
 
         self._stable_domains, self._stable_domain_vertices = self.get_pourbaix_domains(self._processed_entries)
 
+    def _init_open_CO2(
+        self,
+        solid_entries: list[PourbaixEntry],
+        ion_entries: list[PourbaixEntry],
+        conc_dict: dict[str, float],
+        nproc: int | None,
+    ) -> None:
+        """Set up entries with C open to a CO2 reservoir. Only the non-H/O/C ("closed")
+        elements are balanced.
+        """
+        open_elts = self.elements_ho | {Element("C")}
+        closed_comp = {k: v for k, v in self._elt_comp.items() if Element(k) not in open_elts}
+        if not closed_comp:
+            raise ValueError(
+                "comp_dict must contain at least one element other than H, O and C (the closed elements) "
+                "when open_CO2 is True."
+            )
+        closed = {Element(k) for k in closed_comp}
+
+        self._unprocessed_entries = solid_entries + ion_entries
+
+        if self.filter_solids:
+            # O is 2.46 b/c pbx entry finds energies referenced to H2O
+            entries_HO = [ComputedEntry("H", 0), ComputedEntry("O", 2.46)]
+            solid_pd = PhaseDiagram(solid_entries + entries_HO)
+            solid_entries = list(set(solid_pd.stable_entries) - set(entries_HO))
+
+        # keep only entries that contain closed elements, and no elements outside comp_dict
+        kept = [
+            entry
+            for entry in solid_entries + ion_entries
+            if (elts := set(entry.composition.elements) - open_elts) and elts <= closed
+        ]
+        if not kept:
+            raise ValueError(f"No entries contain the closed elements {sorted(el.symbol for el in closed)}")
+
+        # The concentration of an ion with one or more closed elements is set by its most
+        # limiting closed element, e.g. for CaSO4(aq), min(c_Ca, c_S).
+        for entry in kept:
+            if entry.phase_type == "Ion":
+                entry.concentration = min(
+                    conc_dict[el.symbol] / entry.composition[el] for el in set(entry.composition.elements) - open_elts
+                )
+
+        self.pbx_elts = self.pourbaix_elements = sorted(closed)
+        self.dim = len(self.pbx_elts) - 1
+        self._elt_comp = closed_comp
+        self._filtered_entries = kept
+        self._multi_element = len(closed_comp) > 1
+        self._processed_entries = self._preprocess_pourbaix_entries(kept, nproc=nproc) if self._multi_element else kept
+
+    def _normalized_energy_at_conditions(self, entry: PourbaixEntry, pH, V):
+        """Normalized energy of an entry at (pH, V), honoring open_CO2."""
+        if self.open_CO2:
+            return entry.normalized_energy_at_conditions_CO2(pH, V, self._mu_CO2)
+        return entry.normalized_energy_at_conditions(pH, V)
+
+    @property
+    def _mu_CO2(self) -> float:
+        """mu_CO2 as a float; only valid when open_CO2 is True."""
+        if self.mu_CO2 is None:
+            raise ValueError("mu_CO2 is not set")
+        return self.mu_CO2
+
     def _convert_entries_to_points(self, pourbaix_entries: list[PourbaixEntry]) -> NDArray:
         """
         Args:
@@ -550,12 +726,21 @@ class PourbaixDiagram(MSONable):
             NDAarray: vectors as [[nph, nphi, e0, x1, x2, ..., xn-1]]
                 corresponding to each entry in nph-nphi-composition space
         """
-        vecs = [
-            [entry.npH, entry.nPhi, entry.energy] + [entry.composition.get(elt) for elt in self.pbx_elts[:-1]]
-            for entry in pourbaix_entries
-        ]
-        vecs = np.array(vecs)
-        norms = np.transpose([[entry.normalization_factor for entry in pourbaix_entries]])
+        rows: list[list[float]]
+        if self.open_CO2:
+            rows = [
+                [entry.npH_CO2, entry.nPhi_CO2, entry.energy_CO2 - entry.nCO2 * self._mu_CO2]
+                + [entry.composition.get(elt) for elt in self.pbx_elts[:-1]]
+                for entry in pourbaix_entries
+            ]
+            norms = np.transpose([[entry.normalization_factor_CO2 for entry in pourbaix_entries]])
+        else:
+            rows = [
+                [entry.npH, entry.nPhi, entry.energy] + [entry.composition.get(elt) for elt in self.pbx_elts[:-1]]
+                for entry in pourbaix_entries
+            ]
+            norms = np.transpose([[entry.normalization_factor for entry in pourbaix_entries]])
+        vecs = np.array(rows)
         vecs *= norms
         return vecs
 
@@ -652,17 +837,18 @@ class PourbaixDiagram(MSONable):
         all_combos = [list(combo) for combo in set(itertools.chain.from_iterable(combos))]
 
         multi_entries: list = []
+        process_multientry = self.process_multientry_CO2 if self.open_CO2 else self.process_multientry
 
         # Parallel processing of multi-entry generation
         if nproc is not None:
-            func = partial(self.process_multientry, prod_comp=tot_comp)
+            func = partial(process_multientry, prod_comp=tot_comp)
             with Pool(nproc) as proc_pool:
                 multi_entries = list(proc_pool.imap(func, all_combos))
             multi_entries = list(filter(bool, multi_entries))
         else:
             # Serial processing of multi-entry generation
             for combo in all_combos:
-                if multi_entry := self.process_multientry(combo, prod_comp=tot_comp):
+                if multi_entry := process_multientry(combo, prod_comp=tot_comp):
                     multi_entries.append(multi_entry)
 
         return multi_entries
@@ -737,7 +923,35 @@ class PourbaixDiagram(MSONable):
                 coefficients to filter, if weights are lower than
                 this value, the entry is not returned
         """
-        dummy_oh = [Composition("H"), Composition("O")]
+        return PourbaixDiagram._process_multientry(
+            entry_list, prod_comp, [Composition("H"), Composition("O")], coeff_threshold
+        )
+
+    @staticmethod
+    def process_multientry_CO2(
+        entry_list: Sequence, prod_comp: Composition, coeff_threshold: float = 1e-4
+    ) -> MultiEntry | None:
+        """Same as process_multientry, but for a system open to CO2, i.e. H, O
+        and C are all free to balance the reaction.
+
+        Args:
+            entry_list (Sequence[Entry]): Entries from which to
+                create a MultiEntry
+            prod_comp (Composition): composition constraint for setting
+                weights of MultiEntry
+            coeff_threshold (float): threshold of stoichiometric
+                coefficients to filter, if weights are lower than
+                this value, the entry is not returned
+        """
+        return PourbaixDiagram._process_multientry(
+            entry_list, prod_comp, [Composition("H"), Composition("O"), Composition("C")], coeff_threshold
+        )
+
+    @staticmethod
+    def _process_multientry(
+        entry_list: Sequence, prod_comp: Composition, dummy_oh: list[Composition], coeff_threshold: float
+    ) -> MultiEntry | None:
+        """Shared implementation of process_multientry(_CO2); dummy_oh are the open species."""
         try:
             # Get balanced reaction coeffs, ensuring all < 0 or conc thresh
             # Note that we get reduced compositions for solids and non-reduced
@@ -786,16 +1000,54 @@ class PourbaixDiagram(MSONable):
                 The list of boundary points are the sides of the N-1
                 dim polytope bounding the allowable ph-V range of each entry.
         """
-        if limits is None:
-            limits = [[-2, 16], [-4, 4]]
-
-        # Get hyperplanes
         hyperplanes = np.array(
             [
                 np.array([-PREFAC * entry.npH, -entry.nPhi, 0, -entry.energy]) * entry.normalization_factor
                 for entry in pourbaix_entries
             ]
         )
+        return PourbaixDiagram._get_domains_from_hyperplanes(pourbaix_entries, hyperplanes, limits)
+
+    @staticmethod
+    def get_CO2_pourbaix_domains(
+        pourbaix_entries: list[PourbaixEntry],
+        mu_CO2: float,
+        limits: list[list[float]] | None = None,
+    ) -> tuple[dict, dict]:
+        """Get a set of Pourbaix stable domains in pH-V space for a system open
+        to a CO2 reservoir. Same as get_pourbaix_domains, except that each entry's
+        energy is energy_CO2 - nCO2 * mu_CO2 with npH_CO2 and nPhi_CO2 coefficients,
+        normalized per atom other than H, O and C.
+
+        Args:
+            pourbaix_entries (list[PourbaixEntry]): Pourbaix entries
+                with which to construct stable Pourbaix domains
+            mu_CO2 (float): chemical potential of the CO2 reservoir (eV/CO2)
+            limits (list[list[float]]): limits in which to do the pourbaix
+                analysis
+
+        Returns:
+            tuple[dict[PourbaixEntry, list], dict[PourbaixEntry, NDArray]: see get_pourbaix_domains
+        """
+        hyperplanes = np.array(
+            [
+                np.array([-PREFAC * entry.npH_CO2, -entry.nPhi_CO2, 0, -(entry.energy_CO2 - entry.nCO2 * mu_CO2)])
+                * entry.normalization_factor_CO2
+                for entry in pourbaix_entries
+            ]
+        )
+        return PourbaixDiagram._get_domains_from_hyperplanes(pourbaix_entries, hyperplanes, limits)
+
+    @staticmethod
+    def _get_domains_from_hyperplanes(
+        pourbaix_entries: list[PourbaixEntry],
+        hyperplanes: NDArray,
+        limits: list[list[float]] | None = None,
+    ) -> tuple[dict, dict]:
+        """Construct stable domains from entry hyperplanes [a_pH, a_V, 0, -g0] * norm."""
+        if limits is None:
+            limits = [[-2, 16], [-4, 4]]
+
         hyperplanes[:, 2] = 1
 
         max_contribs = np.max(np.abs(hyperplanes), axis=0)
@@ -857,7 +1109,7 @@ class PourbaixDiagram(MSONable):
         Returns:
             PourbaixEntry: stable entry at pH, V
         """
-        energies_at_conditions = [entry.normalized_energy_at_conditions(pH, V) for entry in self.stable_entries]
+        energies_at_conditions = [self._normalized_energy_at_conditions(entry, pH, V) for entry in self.stable_entries]
         return self.stable_entries[np.argmin(energies_at_conditions)]
 
     def get_decomposition_energy(
@@ -880,18 +1132,19 @@ class PourbaixDiagram(MSONable):
                 the "Pourbaix hull" in eV/atom at the given conditions
         """
         # Check composition consistency between entry and Pourbaix diagram:
+        open_elts = self.elements_ho | {Element("C")} if self.open_CO2 else self.elements_ho
         pbx_comp = Composition(self._elt_comp).fractional_composition
         entry_pbx_comp = Composition(
-            {elt: coeff for elt, coeff in entry.composition.items() if elt not in self.elements_ho}
+            {elt: coeff for elt, coeff in entry.composition.items() if elt not in open_elts}
         ).fractional_composition
         if entry_pbx_comp != pbx_comp:
             raise ValueError("Composition of stability entry does not match Pourbaix Diagram")
-        entry_normalized_energy = entry.normalized_energy_at_conditions(pH, V)
+        entry_normalized_energy = self._normalized_energy_at_conditions(entry, pH, V)
         hull_energy = self.get_hull_energy(pH, V)
         decomposition_energy = entry_normalized_energy - hull_energy
 
         # Convert to eV/atom instead of eV/normalized formula unit
-        decomposition_energy /= entry.normalization_factor
+        decomposition_energy /= entry.normalization_factor_CO2 if self.open_CO2 else entry.normalization_factor
         decomposition_energy /= entry.composition.num_atoms
         return decomposition_energy
 
@@ -907,7 +1160,9 @@ class PourbaixDiagram(MSONable):
             np.array: minimum Pourbaix energy at conditions
         """
         pH_arr, V_arr = np.asarray(pH), np.asarray(V)
-        all_gs = np.array([entry.normalized_energy_at_conditions(pH_arr, V_arr) for entry in self.stable_entries])
+        all_gs = np.array(
+            [self._normalized_energy_at_conditions(entry, pH_arr, V_arr) for entry in self.stable_entries]
+        )
         return np.min(all_gs, axis=0)
 
     def get_stable_entry(self, pH: float, V: float) -> PourbaixEntry | MultiEntry:
@@ -921,7 +1176,7 @@ class PourbaixDiagram(MSONable):
             PourbaixEntry | MultiEntry: Pourbaix or multi-entry
                 corresponding to the minimum energy entry at a given pH, V condition
         """
-        all_gs = np.array([entry.normalized_energy_at_conditions(pH, V) for entry in self.stable_entries])
+        all_gs = np.array([self._normalized_energy_at_conditions(entry, pH, V) for entry in self.stable_entries])
         return self.stable_entries[np.argmin(all_gs)]
 
     @property
@@ -953,6 +1208,8 @@ class PourbaixDiagram(MSONable):
             "comp_dict": self._elt_comp,
             "conc_dict": self._conc_dict,
             "filter_solids": self.filter_solids,
+            "open_CO2": self.open_CO2,
+            "mu_CO2": self.mu_CO2,
         }
 
     @classmethod
@@ -970,6 +1227,8 @@ class PourbaixDiagram(MSONable):
             comp_dict=dct.get("comp_dict"),
             conc_dict=dct.get("conc_dict"),
             filter_solids=bool(dct.get("filter_solids")),
+            open_CO2=bool(dct.get("open_CO2", False)),
+            mu_CO2=dct.get("mu_CO2"),
         )
 
 

@@ -2355,6 +2355,104 @@ class TestMaterialsProjectAqueousCompatibility:
         )
         assert hydrate_entry2.uncorrected_energy - hydrate_entry2.energy == 0
 
+    def test_default_options_off(self):
+        compat = MaterialsProjectAqueousCompatibility(
+            o2_energy=-10, h2o_energy=-20, h2o_adjustments=-0.5, solid_compat=None
+        )
+        assert compat.entropy_reference == "kubaschewski"
+        assert compat.entropy_temperature == 298
+        assert "CaCO3" not in compat.cpd_entropies
+        for formula in ("CaCO3", "Li3N", "Li2O"):
+            assert compat.get_adjustments(ComputedEntry(formula, -10)) == []
+
+    def test_entropy_reference_nbs(self):
+        compat = MaterialsProjectAqueousCompatibility(
+            o2_energy=-10, h2o_energy=-20, h2o_adjustments=-0.5, solid_compat=None, entropy_reference="nbs"
+        )
+        assert compat.entropy_temperature == 300
+        assert compat.cpd_entropies["O2"] == approx(0.311731)
+        assert compat.cpd_entropies["H2O"] == approx(0.076963)
+        o2_entry = ComputedEntry(Composition("O2"), -4.9276 * 2)
+        initial_energy = o2_entry.energy_per_atom
+        o2_entry = compat.process_entries(o2_entry)[0]
+        assert initial_energy - o2_entry.energy_per_atom == approx(0.311731)
+        with pytest.raises(ValueError, match="Unknown entropy_reference"):
+            MaterialsProjectAqueousCompatibility(
+                o2_energy=-10, h2o_energy=-20, h2o_adjustments=-0.5, entropy_reference="x"
+            )
+
+    def test_solid_entropies(self):
+        compat = MaterialsProjectAqueousCompatibility(
+            o2_energy=-10, h2o_energy=-20, h2o_adjustments=-0.5, solid_compat=None, solid_entropies=True
+        )
+        # molecular-like reference values are never overwritten by the phonon database
+        assert compat.cpd_entropies["O2"] == approx(0.316731)
+        assert compat.cpd_entropies["H2O"] == approx(0.071963)
+        assert "H2" not in compat.cpd_entropies
+        assert compat.cpd_entropies["CaCO3"] == approx(0.0586527, abs=1e-6)
+
+        entry = ComputedEntry(Composition("Ca2C2O6"), -10)
+        initial_energy = entry.energy_per_atom
+        entry = compat.process_entries(entry)[0]
+        assert initial_energy - entry.energy_per_atom == approx(compat.cpd_entropies["CaCO3"])
+
+    def test_hydrate_correction_off(self):
+        compat = MaterialsProjectAqueousCompatibility(
+            o2_energy=-10, h2o_energy=-20, h2o_adjustments=-0.5, solid_compat=None, hydrate_correction=False
+        )
+        hydrate_entry = ComputedEntry(Composition("FeH4O2"), -10)  # nH2O = 2
+        compat.process_entries([hydrate_entry])
+        assert hydrate_entry.uncorrected_energy - hydrate_entry.energy == 0
+
+    def test_nitrogen_correction(self):
+        compat = MaterialsProjectAqueousCompatibility(
+            o2_energy=-10, h2o_energy=-20, h2o_adjustments=-0.5, solid_compat=None, nitrogen_correction=0.26
+        )
+        adjustments = compat.get_adjustments(ComputedEntry(Composition("Li3N2"), -10))
+        n_corr = [adj for adj in adjustments if adj.name == "MP Aqueous Nitrogen correction"]
+        assert len(n_corr) == 1
+        assert n_corr[0].value == approx(0.52)
+        n2_adjustments = compat.get_adjustments(ComputedEntry(Composition("N2"), -10))
+        assert not any(adj.name == "MP Aqueous Nitrogen correction" for adj in n2_adjustments)
+
+    def test_universal_solid_shift(self):
+        compat = MaterialsProjectAqueousCompatibility(
+            o2_energy=-10,
+            h2o_energy=-20,
+            h2o_adjustments=-0.5,
+            solid_compat=None,
+            universal_solid_shift_eV_per_atom=-0.055,
+        )
+
+        def shift(formula):
+            adjs = compat.get_adjustments(ComputedEntry(Composition(formula), -10))
+            return sum(adj.value for adj in adjs if adj.name == "MP Aqueous universal solid shift")
+
+        assert shift("Li2O") == approx(-0.165)
+        for formula in ("Li", "O2", "N2", "Cl2", "H2O"):
+            assert shift(formula) == 0
+
+    def test_pyeql_options_combined(self):
+        """All pyEQL-style options together, with H2O/O2 auto-detected from entries."""
+        h2o_entry = ComputedEntry(Composition("H2O"), (-5.195 + 0.234) * 3, correction=-0.234 * 3)
+        o2_entry = ComputedEntry(Composition("O2"), -4.9276 * 2)
+        h2_entry = ComputedEntry(Composition("H2"), -3.0)
+        caco3 = ComputedEntry(Composition("CaCO3"), -38.0)
+        compat = MaterialsProjectAqueousCompatibility(
+            solid_compat=None,
+            entropy_reference="nbs",
+            solid_entropies=True,
+            hydrate_correction=False,
+            nitrogen_correction=0.26,
+            universal_solid_shift_eV_per_atom=-0.062,
+        )
+        entries = compat.process_entries([h2o_entry, o2_entry, h2_entry, caco3])
+        h2o_entry, o2_entry, h2_entry, caco3 = entries
+        # formation free energy of water still reproduces MU_H2O
+        h2o_form_e = 3 * h2o_entry.energy_per_atom - 2 * h2_entry.energy_per_atom - o2_entry.energy_per_atom
+        assert h2o_form_e == approx(MU_H2O)
+        assert caco3.energy - caco3.uncorrected_energy == approx(5 * (-0.062 - compat.cpd_entropies["CaCO3"]))
+
     def test_processing_entries_inplace(self):
         h2o_entry = ComputedEntry(Composition("H2O"), (-5.195 + 0.234) * 3, correction=-0.234 * 3)  # -5.195 eV/atom
         o2_entry = ComputedEntry(Composition("O2"), -4.9276 * 2)
